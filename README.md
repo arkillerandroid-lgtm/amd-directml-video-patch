@@ -1,65 +1,82 @@
-# AMD DirectML Video Generation Patch (Conv3D Workaround) 🚀
+# AMD DirectML Conv3D Patch (Windows)
 
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 ![PyTorch](https://img.shields.io/badge/PyTorch-DirectML-red)
 ![Windows](https://img.shields.io/badge/OS-Windows-blue)
 
-A pure Python monkey-patch to fix the `RuntimeError: input must be 4-dimensional` when trying to generate video on AMD GPUs using DirectML on Windows.
+A pure-Python monkey-patch that implements **mathematically exact `conv3d` via `conv2d`** to work around `RuntimeError: input must be 4-dimensional` when running 3D/video models on AMD GPUs with `torch-directml` on Windows.
 
-## 🚨 The Problem
+## The Problem
 
-If you are an AMD user on Windows trying to run Zeroscope, VideoCrafter, AnimateDiff, or any other video generation model using `torch-directml`, you will immediately hit this error:
+When running video diffusion models (such as `cerspense/zeroscope_v2_576w`, ModelScope, or AnimateDiff) on Windows using `torch-directml`, PyTorch raises:
 
-```
+```text
 RuntimeError: input must be 4-dimensional
 ```
 
-**Why does this happen?** 
-Microsoft's `torch-directml` currently lacks support for 3D Convolutions (`F.conv3d`), which require 5D tensors (Batch, Channels, Frames, Height, Width). The underlying driver falls back to throwing an error because it expects 4D spatial tensors (Images).
+`torch-directml` does not currently implement native 3D convolutions (`torch.nn.functional.conv3d`) on 5D tensors `(B, C, D, H, W)`.
 
-## 🛠️ The Solution
+## How This Patch Works
 
-This repository provides a **pure Python pseudo-3D workaround**. It intercepts all calls to `torch.nn.functional.conv3d` and dynamically decomposes them into 2D operations (`conv2d`) that the AMD DirectML driver can process natively.
+`directml_conv3d_patch.py` intercepts calls to `torch.nn.functional.conv3d`:
 
-It flattens the temporal dimension (Frames) into the batch dimension, processes the spatial convolution across all frames simultaneously, and rebuilds the 5D tensor before handing it back to PyTorch.
+1. It attempts the native `conv3d` call first (so CPU/CUDA/ROCm or future DirectML builds run natively).
+2. If the backend raises `RuntimeError`, it falls back to `conv3d_via_conv2d`, which computes the **exact** 3D convolution by:
+   - Padding the temporal dimension `D` using `torch.zeros` + `torch.cat` (avoiding 5D `F.pad` issues on DirectML).
+   - Iterating over each temporal kernel slice `kt` in `0 .. kD - 1`, flattening `(B, D_out)` into the batch dimension, running `F.conv2d`, and accumulating the sum (applying `bias` only once).
+   - Supporting arbitrary `stride`, `padding` (int, 3-tuple, `"same"`, `"valid"`), `dilation`, and `groups`.
 
-### Benefits
-- **No C++ compilation required:** Just drop the python script in your project.
-- **No Linux/ROCm required:** Generates video natively on Windows.
-- **No driver modifications:** Runs in user-space.
+### Verification
 
-### Limitations
-- **Pseudo-3D:** Because we discard the temporal depth of the convolution kernel to make it fit in 2D, inter-frame coherence is approximated. The video will generate, but motion might have slight flickering compared to native 3D convolutions.
-- **Slower Rendering:** Bypassing native implementations means VRAM and computation are handled less efficiently.
-- **VRAM Heavy:** You MUST use `pipeline.enable_attention_slicing(slice_size=1)` and keep resolutions low (e.g., 256x448 @ 8 frames) to fit within 16GB VRAM.
+Run the included unit test suite to verify numerical equivalence against PyTorch's native CPU `F.conv3d` (and against DirectML if `torch-directml` is installed):
 
-## 📦 Usage
+```bash
+python test_patch.py
+```
 
-1. Copy `directml_conv3d_patch.py` to your project folder.
-2. Import it at the **very top** of your main script, immediately after importing `torch`.
+Verified on Windows with an AMD RX 9060 XT (`torch-directml`) across 7 CPU test cases and a DirectML GPU test (`max_diff <= 2e-5` in `float32`).
+
+## Honest Limitations
+
+This is a **compatibility workaround**, not a performance solution:
+
+- **Very slow rendering:** `torch-directml` has high overhead on Windows, and decomposing `conv3d` into multiple `conv2d` calls adds extra dispatch/memory overhead. Generating a short 8-frame clip (`256x448`, 20 steps) can take ~1 hour on `torch-directml`.
+- **High VRAM usage:** You will typically need `pipeline.enable_attention_slicing(slice_size=1)` and low resolution/frame counts.
+- **Better alternatives for speed:** If your goal is fast production video generation on AMD hardware, consider **ROCm** (Linux/WSL2 or supported Windows builds), **ZLUDA**, or **Vulkan-based** runtimes (e.g., ComfyUI with compatible backends) instead of `torch-directml`.
+
+## Usage
+
+1. Place `directml_conv3d_patch.py` in your project directory.
+2. Import it after `torch` and before running your pipeline:
 
 ```python
 import torch
 import torch_directml
 from diffusers import DiffusionPipeline
 
-# Import the patch to automatically bridge Conv3D to Conv2D
-import directml_conv3d_patch 
+import directml_conv3d_patch  # Automatically patches F.conv3d
 
-# Setup your pipeline
 device = torch_directml.device()
-pipeline = DiffusionPipeline.from_pretrained("cerspense/zeroscope_v2_576w", torch_dtype=torch.float16)
-
-# CRITICAL: Slice attention to save VRAM when doing pseudo-3D
+pipeline = DiffusionPipeline.from_pretrained(
+    "cerspense/zeroscope_v2_576w",
+    torch_dtype=torch.float16,
+)
 pipeline.enable_attention_slicing(slice_size=1)
 pipeline = pipeline.to(device)
 
-# Generate video
-video_frames = pipeline("A massive fire dragon soaring over the ocean", num_inference_steps=20, height=256, width=448, num_frames=8).frames[0]
+video_frames = pipeline(
+    "A cat running at sunset, cinematic lighting",
+    num_inference_steps=20,
+    height=256,
+    width=448,
+    num_frames=8,
+).frames[0]
 ```
 
-## 📜 Story
-This workaround was developed during a pair-programming session exploring local AI generation on an AMD RX 9060 XT. We realized that instead of giving up on Windows, we could write a software bridge to force the hardware to process the math. 
+## Sample Videos Note
 
-## ⚖️ License
-MIT License - Feel free to use it, share it, and improve it! Let's push for native AMD support together.
+The sample clips included in this repository (`video_dragon.mp4` and `gato_corriendo.mp4`) were generated with **v1** of this script, which used a pseudo-3D approximation (only the central temporal slice `kD // 2`, causing temporal flickering). **v2** replaces that approximation with the exact `conv3d` decomposition verified by `test_patch.py`.
+
+## License
+
+MIT License.
