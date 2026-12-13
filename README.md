@@ -73,9 +73,18 @@ video_frames = pipeline(
 ).frames[0]
 ```
 
-## Sample Videos Note
+## Sample Videos & Visual Comparison (v1 vs v2)
 
-The sample clips included in this repository (`video_dragon.mp4` and `gato_corriendo.mp4`) were generated with **v1** of this script, which used a pseudo-3D approximation (only the central temporal slice `kD // 2`, causing temporal flickering). **v2** replaces that approximation with the exact `conv3d` decomposition verified by `test_patch.py`.
+Generated locally on an **AMD RX 9060 XT** (Windows + `torch-directml`) using `cerspense/zeroscope_v2_576w` (`448x256`, 8 frames):
+
+- **`gato_v2_exacto.mp4`** — Generated with **v2 (exact Conv3D)** in 10 steps (32.1 min, ~192 s/it). Notice the stable background and continuous forward motion across frames.
+- **`gato_corriendo.mp4`** & **`video_dragon.mp4`** — Generated with **v1 (pseudo-3D approximation)** in 20 steps (~64 min), which discarded temporal kernel weights and caused pose/angle jumps between frames.
+
+### v2 — Exact Conv3D (8 frames)
+![v2 Exact Conv3D frames](gato_v2_grid.jpg)
+
+### v1 — Pseudo-3D Approximation (8 frames)
+![v1 Pseudo-3D frames](gato_v1_grid.jpg)
 
 ## License
 
